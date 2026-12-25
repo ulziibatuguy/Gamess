@@ -1,0 +1,200 @@
+name: Build Android APK
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: barichello/godot-ci:4.3
+    steps:
+      - name: Create game files
+        run: |
+          mkdir -p game build
+          cat > game/project.godot << 'EOF'
+          config_version=5
+
+          [application]
+          config/name="Dead Frontier"
+          run/main_scene="res://main.tscn"
+
+          [display]
+          window/size/viewport_width=1280
+          window/size/viewport_height=720
+          window/stretch/mode="canvas_items"
+          window/stretch/aspect="expand"
+
+          [rendering]
+          renderer/rendering_method="gl_compatibility"
+          renderer/rendering_method.mobile="gl_compatibility"
+          textures/vram_compression/import_etc2_astc=true
+          EOF
+
+          cat > game/export_presets.cfg << 'EOF'
+          [preset.0]
+          name="Android"
+          platform="Android"
+          runnable=true
+          export_filter="all_resources"
+          export_path=""
+
+          [preset.0.options]
+          architectures/arm64-v8a=true
+          package/unique_name="com.example.deadfrontier"
+          package/name="Dead Frontier"
+          screen/immersive_mode=true
+          EOF
+
+          cat > game/main.tscn << 'EOF'
+          [gd_scene load_steps=2 format=3]
+
+          [ext_resource type="Script" path="res://main.gd" id="1"]
+
+          [node name="Main" type="Node2D"]
+          script = ExtResource("1")
+          EOF
+
+          cat > game/main.gd << 'EOF'
+          extends Node2D
+
+          const TILE = 64
+          const SIZE = 100
+
+          var noise = FastNoiseLite.new()
+          var cam = Camera2D.new()
+          var hud = Label.new()
+          var player = Vector2.ZERO
+          var zombies = []
+          var loot = []
+          var health = 100.0
+          var hunger = 100.0
+          var kills = 0
+          var touch_start = Vector2.ZERO
+          var move = Vector2.ZERO
+          var attack_timer = 0.0
+          var spawn_timer = 0.0
+          var shot_time = 0.0
+          var shot_to = Vector2.ZERO
+
+          func _ready():
+              add_child(cam)
+              var layer = CanvasLayer.new()
+              add_child(layer)
+              hud.position = Vector2(60, 30)
+              hud.add_theme_font_size_override("font_size", 32)
+              layer.add_child(hud)
+              new_game()
+
+          func new_game():
+              randomize()
+              noise.seed = randi()
+              noise.frequency = 0.08
+              player = Vector2(SIZE, SIZE) * TILE / 2
+              zombies.clear()
+              loot.clear()
+              health = 100.0
+              hunger = 100.0
+              kills = 0
+              move = Vector2.ZERO
+              for i in 150:
+                  loot.append(Vector2(randf(), randf()) * SIZE * TILE)
+
+          func _unhandled_input(event):
+              if event is InputEventScreenTouch:
+                  if event.pressed:
+                      if health <= 0:
+                          new_game()
+                      touch_start = event.position
+                  else:
+                      move = Vector2.ZERO
+              elif event is InputEventScreenDrag:
+                  move = (event.position - touch_start).limit_length(100) / 100
+
+          func spawn_zombie():
+              var pos = player + Vector2.from_angle(randf() * TAU) * 800
+              var runner = randf() < 0.2
+              zombies.append({"pos": pos, "hp": 2 if runner else 3, "speed": 170 if runner else 80})
+
+          func _process(delta):
+              if health <= 0:
+                  return
+              player += move * 220 * delta
+              player = player.clamp(Vector2.ZERO, Vector2.ONE * SIZE * TILE)
+              cam.position = player
+              hunger = max(hunger - delta * 0.7, 0.0)
+              if hunger <= 0:
+                  health -= delta * 3
+              spawn_timer -= delta
+              if spawn_timer <= 0 and zombies.size() < 40:
+                  spawn_zombie()
+                  spawn_timer = 1.2
+              var nearest = null
+              var best = 350.0
+              for z in zombies:
+                  z.pos += z.pos.direction_to(player) * z.speed * delta
+                  var d = z.pos.distance_to(player)
+                  if d < 36:
+                      health -= 12 * delta
+                  if d < best:
+                      best = d
+                      nearest = z
+              attack_timer -= delta
+              shot_time -= delta
+              if nearest != null and attack_timer <= 0:
+                  attack_timer = 0.5
+                  shot_time = 0.08
+                  shot_to = nearest.pos
+                  nearest.hp -= 1
+                  if nearest.hp <= 0:
+                      zombies.erase(nearest)
+                      kills += 1
+              for i in range(loot.size() - 1, -1, -1):
+                  if loot[i].distance_to(player) < 40:
+                      loot.remove_at(i)
+                      hunger = min(hunger + 20, 100.0)
+                      health = min(health + 5, 100.0)
+              hud.text = "Health %d   Food %d   Kills %d" % [health, hunger, kills]
+              if health <= 0:
+                  hud.text = "YOU DIED - Kills %d - tap to restart" % kills
+              queue_redraw()
+
+          func tile_color(x, y):
+              var n = noise.get_noise_2d(x, y)
+              if n < -0.3:
+                  return Color(0.15, 0.3, 0.5)
+              if n < 0.1:
+                  return Color(0.25, 0.4, 0.2)
+              if n < 0.35:
+                  return Color(0.12, 0.27, 0.13)
+              return Color(0.35, 0.35, 0.37)
+
+          func _draw():
+              var half = get_viewport_rect().size / 2
+              var a = ((player - half) / TILE).floor()
+              var b = ((player + half) / TILE).ceil()
+              for x in range(max(int(a.x), 0), min(int(b.x) + 1, SIZE)):
+                  for y in range(max(int(a.y), 0), min(int(b.y) + 1, SIZE)):
+                      draw_rect(Rect2(x * TILE, y * TILE, TILE, TILE), tile_color(x, y))
+              for item in loot:
+                  draw_rect(Rect2(item - Vector2(10, 10), Vector2(20, 20)), Color.GOLD)
+              for z in zombies:
+                  draw_circle(z.pos, 18, Color.DARK_RED if z.speed > 100 else Color.YELLOW_GREEN)
+              if shot_time > 0:
+                  draw_line(player, shot_to, Color.WHITE, 4)
+              draw_circle(player, 20, Color.SKY_BLUE)
+          EOF
+
+      - name: Export APK
+        run: |
+          export HOME=/root
+          cd game
+          godot --headless --import
+          godot --headless --verbose --export-debug "Android" ../build/dead-frontier.apk
+          test -f ../build/dead-frontier.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v6
+        with:
+          name: dead-frontier-apk
+          path: build/dead-frontier.apk
